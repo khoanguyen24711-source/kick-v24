@@ -1,0 +1,147 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRutils.h>
+#include <vector>
+
+const uint16_t kSendPin = 25; 
+const uint16_t kRecvPin = 32; 
+
+IRrecv irrecv(kRecvPin);
+IRsend irsend(kSendPin);
+decode_results results;
+
+struct IRData {
+  String name; uint64_t code; uint16_t bits; decode_type_t type;
+};
+std::vector<IRData> irList;
+int currentTab = 0; 
+int scrollY = 0; 
+int lastTouchY = -1;
+String broMessage = "hy master!";
+
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config(); c.pin_cs = 15; c.pin_rst = 4; c.panel_width = 320; c.panel_height = 480; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; _l.config(c); _p.setLight(&_l); } 
+    { auto c = _t.config(); c.pin_cs = 33; c.spi_host = HSPI_HOST; c.bus_shared = true; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+void drawUI() {
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK);
+  lcd.setTextColor(TFT_WHITE);
+  lcd.setTextSize(2);
+  
+  if (currentTab == 0) {
+    lcd.drawString("[ MAIN SYSTEM ]", 10, 10);
+    lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+    lcd.drawRect(210, 80, 100, 80, TFT_WHITE); lcd.drawCenterString("SCAN", 260, 110);
+    lcd.drawRect(210, 180, 100, 80, TFT_WHITE); lcd.drawCenterString("LIST", 260, 210);
+  } else {
+    lcd.drawString("[ IR LIST ]", 10, 10);
+    lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+    
+    // リストの描画
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 60 + (i * 70) + scrollY;
+      // 画面表示範囲内のみ描画
+      if (itemY > 40 && itemY < 400) { 
+        lcd.drawRect(10, itemY, 180, 60, TFT_WHITE);
+        lcd.setCursor(20, itemY + 20); lcd.print(irList[i].name);
+        lcd.drawRect(200, itemY, 110, 60, TFT_RED); 
+        lcd.drawCenterString("SEND", 255, itemY + 20);
+      }
+    }
+    // フッター固定エリア
+    lcd.fillRect(0, 410, 320, 70, TFT_BLACK);
+    lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+    lcd.drawRect(10, 420, 150, 50, TFT_YELLOW); 
+    lcd.setTextColor(TFT_BLACK); lcd.drawCenterString("SCRIPT", 85, 435); lcd.setTextColor(TFT_WHITE);
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435);
+  }
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+void runScript() {
+  if (irList.empty()) return;
+  for (int i = 0; i < (int)irList.size(); i++) {
+    irsend.send(irList[i].type, irList[i].code, irList[i].bits);
+    delay(200); 
+  }
+  broMessage = "SCRIPT DONE!"; drawUI();
+}
+
+void setup() {
+  irrecv.enableIRIn();
+  irsend.begin();
+  lcd.init();
+  lcd.setRotation(0);
+  lcd.calibrateTouch(NULL, TFT_WHITE, TFT_BLACK, 20); 
+  drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab == 0) {
+      if (tx > 200 && ty > 80 && ty < 160) { // SCAN
+        broMessage = "Scanning..."; drawUI();
+        unsigned long start = millis();
+        while(millis() - start < 5000) {
+          if (irrecv.decode(&results)) {
+            irList.push_back({"SIG " + String(irList.size()+1), results.value, (uint16_t)results.bits, results.decode_type});
+            irrecv.resume(); broMessage = "GOT IT!"; break;
+          }
+        }
+        drawUI();
+      } else if (tx > 200 && ty > 180 && ty < 260) { // LIST
+        currentTab = 1; scrollY = 0; drawUI();
+      }
+    } else { // LIST TAB
+      // 1. スクリプト / バックボタン (下部固定エリア)
+      if (ty > 410) {
+        if (tx < 160) { runScript(); delay(200); }
+        else if (tx > 200) { currentTab = 0; drawUI(); delay(200); }
+      }
+      // 2. SENDボタン判定 (右側エリア)
+      else if (tx > 200) {
+        for (int i = 0; i < (int)irList.size(); i++) {
+          int itemY = 60 + (i * 70) + scrollY;
+          if (ty > itemY && ty < itemY + 60) {
+            irsend.send(irList[i].type, irList[i].code, irList[i].bits);
+            lcd.fillRect(200, itemY, 110, 60, TFT_GREEN);
+            lcd.drawCenterString("SEND", 255, itemY + 20);
+            delay(150); drawUI();
+            return;
+          }
+        }
+      }
+      // 3. スクロール処理 (左側エリアを触った時)
+      else {
+        if (lastTouchY != -1) {
+          int diff = ty - lastTouchY;
+          if (abs(diff) > 2) { 
+            scrollY += diff;
+            // スクロール範囲制限
+            if (scrollY > 0) scrollY = 0;
+            int maxScroll = -((int)irList.size() * 70 - 300);
+            if (irList.size() > 4 && scrollY < maxScroll) scrollY = maxScroll;
+            drawUI();
+          }
+        }
+        lastTouchY = ty;
+      }
+    }
+  } else {
+    lastTouchY = -1; // 離したらリセット
+  }
+}
